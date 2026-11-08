@@ -22,7 +22,7 @@ Requires macOS 11 or later and Python 3, available with the Xcode Command Line T
 
 ## Windows
 
-1. Download **MK2 Activator.exe** from [Releases](../../releases).
+1. Download **MK2 Activator.exe** from [Releases](https://github.com/nexushouser92/Obsidian-MK2-Connect/releases/tag/v1.0.1).
 2. Close the music software and open the activator.
 3. Click **Enable MK2**, then connect your MK2 and open the music software.
 
