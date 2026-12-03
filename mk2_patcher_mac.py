@@ -1,15 +1,18 @@
 """MK2 Activator for music software on macOS: a command-line front end over patch_mk2_mac.py.
 
-Finds compatible application, tells whether it is original or patched, and enables the MK2 or restores the original.
-Only touches the binary where identify() in patch_mk2_mac.py finds the Jam block. Before the first change it keeps a copy
-of the original binary and its _CodeSignature in /Library/Application Support/MK2 Activator, and after patching it
-signs the app ad hoc (the original signature no longer matches the changed bytes).
+Finds every installed compatible binary — the standalone application and, separately, its VST3, Audio Unit and
+AAX plugin builds (each is its own bundle, so a DAW loading the plugin never sees the standalone patch) — tells
+whether each is original or patched, and enables the MK2 or restores the original across all of them at once.
+Only touches a binary where identify() in patch_mk2_mac.py finds the Jam block. Before the first change on a bundle
+it keeps a copy of its original binary and its _CodeSignature under /Library/Application Support/MK2 Activator
+(one subfolder per format), and after patching it signs the bundle ad hoc (the original signature no longer
+matches the changed bytes).
 
 Usage:
-    python3 mk2_patcher_mac.py status                  say what state music software is in (no changes)
-    sudo python3 mk2_patcher_mac.py enable             enable the MK2
-    sudo python3 mk2_patcher_mac.py restore            go back to the original
-Options: --app PATH (choose the application), --yes (skip the question).
+    python3 mk2_patcher_mac.py status                  say what state every installed format is in (no changes)
+    sudo python3 mk2_patcher_mac.py enable             enable the MK2 everywhere it is found
+    sudo python3 mk2_patcher_mac.py restore            go back to the original everywhere it is found
+Options: --app PATH (act on this single bundle instead of auto-detecting), --yes (skip the question).
 """
 import mmap
 import hashlib
@@ -26,6 +29,20 @@ DEFAULT_APP = "/Applications/Native Instruments/Maschine 3/Maschine 3.app"
 BACKUP_DIR = "/Library/Application Support/MK2 Activator"
 PROCESS_NAME = "Maschine 3"
 JAM_WARNING = "!!! WARNING: JAM CONTROLLER WILL STOP WORKING IN THE MUSIC SOFTWARE WHILE THE MK2 IS ENABLED !!!"
+
+# label -> (slug used for its own backup subfolder, default install path) for every bundle format NI ships.
+TARGET_SPECS = [
+    ("Standalone application", "standalone", DEFAULT_APP),
+    ("VST3 plugin", "vst3", "/Library/Audio/Plug-Ins/VST3/Maschine 3.vst3"),
+    ("Audio Unit plugin", "au", "/Library/Audio/Plug-Ins/Components/Maschine 3.component"),
+    ("AAX plugin", "aax", "/Library/Application Support/Avid/Audio/Plug-Ins/Maschine 3.aaxplugin"),
+]
+
+
+def find_targets():
+    """Returns (label, slug, bundle path, its own backup dir) for every compatible bundle found on disk."""
+    return [(label, slug, path, os.path.join(BACKUP_DIR, slug))
+            for label, slug, path in TARGET_SPECS if os.path.isfile(exe_path(path))]
 
 
 class Abort(Exception):
@@ -182,11 +199,63 @@ def elevate():
     os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
 
 
+def multi_status(porcelain):
+    """Prints the status of every auto-detected bundle. Porcelain: one "slug\\tstate\\tlabel\\tmessage" line each."""
+    targets = find_targets()
+    if not targets:
+        if not porcelain:
+            print("No compatible installation was found. Use --app to point to the application or plugin bundle.")
+        return
+    for label, slug, path, _ in targets:
+        state, text = describe(path)
+        if porcelain:
+            print(f"{slug}\t{state or 'unsupported'}\t{label}\t{text.replace(chr(10), ' ')}")
+        else:
+            print(text)
+
+
+def multi_apply(enabling, assume_yes, running=software_running, sign_app=sign):
+    """Enables or restores every auto-detected bundle that needs it. Raises Abort only if nothing could be done."""
+    targets = find_targets()
+    if not targets:
+        raise Abort("No compatible installation was found. Use --app to point to the application or plugin bundle.")
+    wanted_state = "original" if enabling else "patched"
+    candidates = [(label, path, backup_dir) for label, _, path, backup_dir in targets
+                 if read_state(path)[0] == wanted_state]
+    if not candidates:
+        raise Abort("Nothing to enable: already enabled (or unsupported) everywhere it was found." if enabling else
+                    "Nothing to restore: not enabled anywhere it was found.")
+    if enabling and not assume_yes:
+        print(f"\n{JAM_WARNING}\n")
+        names = ", ".join(label for label, _, _ in candidates)
+        if input(f"Do you want to enable the MK2 on: {names}? [y/N] ").strip().lower() not in ("y", "yes"):
+            return
+    errors, hows = [], []
+    for label, path, backup_dir in candidates:
+        try:
+            hows.append(enable(path, backup_dir, running=running, sign_app=sign_app) if enabling else
+                       restore(path, backup_dir, running=running, sign_app=sign_app))
+        except Abort as e:
+            errors.append(f"{label}: {e}")
+    if errors and len(errors) == len(candidates):
+        raise Abort("Nothing was changed:\n  " + "\n  ".join(errors))
+    if enabling:
+        msg = "MK2 enabled" + (" everywhere it was found" if len(candidates) > 1 else "") + \
+            ". Connect the MK2 and open the music software or your DAW.\n" \
+            "If your software provider’s installer updates the software, run this again."
+    else:
+        msg = "Back to factory state" + (" everywhere it was found" if len(candidates) > 1 else "") + \
+            ". The Jam controller works again." + (" (restored from the saved copy)" if "backup" in hows else "")
+    if errors:
+        msg += "\nSome could not be changed:\n  " + "\n  ".join(errors)
+    print(msg)
+
+
 def main(argv):
     args = [a for a in argv if a not in ("--yes", "--porcelain")]
     assume_yes = "--yes" in argv
     porcelain = "--porcelain" in argv      # for the app window: first line is the state, then the message
-    app = DEFAULT_APP
+    app = None
     if "--app" in args:
         i = args.index("--app")
         app = os.path.normpath(args[i + 1]) if i + 1 < len(args) else sys.exit(__doc__)
@@ -197,23 +266,29 @@ def main(argv):
 
     try:
         if command == "status":
-            state, text = describe(app)
-            print(f"{state or 'unsupported'}\n{text}" if porcelain else text)
+            if app is not None:
+                state, text = describe(app)
+                print(f"{state or 'unsupported'}\n{text}" if porcelain else text)
+            else:
+                multi_status(porcelain)
             return
         if os.geteuid() != 0:
             elevate()
-        if command == "enable":
-            if not assume_yes:
-                print(f"\n{JAM_WARNING}\n")
-                if input("Do you want to enable the MK2? [y/N] ").strip().lower() not in ("y", "yes"):
-                    return
-            enable(app)
-            print("MK2 enabled. Connect the MK2 and open the music software.\n"
-                  "If your software provider’s installer updates music software, you will need to enable it again.")
+        if app is not None:
+            if command == "enable":
+                if not assume_yes:
+                    print(f"\n{JAM_WARNING}\n")
+                    if input("Do you want to enable the MK2? [y/N] ").strip().lower() not in ("y", "yes"):
+                        return
+                enable(app)
+                print("MK2 enabled. Connect the MK2 and open the music software.\n"
+                      "If your software provider’s installer updates music software, you will need to enable it again.")
+            else:
+                how = restore(app)
+                print("The music software is back to its factory state. The Jam controller works again."
+                      + (" (restored from the saved copy)" if how == "backup" else ""))
         else:
-            how = restore(app)
-            print("The music software is back to its factory state. The Jam controller works again."
-                  + (" (restored from the saved copy)" if how == "backup" else ""))
+            multi_apply(command == "enable", assume_yes)
     except Abort as e:
         sys.exit(f"ERROR: {e}")
     except PermissionError as e:

@@ -1,11 +1,11 @@
-"""MK2 patch for Maschine 3: reuses the Maschine Jam subscription block (PID 0x1500)
-so it sends PID_CONNECT for the Maschine MK2 (PID 0x1140), using the free slot +0x368.
+"""MK2 patch for music software: reuses the Jam controller subscription block (PID 0x1500)
+so it sends PID_CONNECT for the MK2 controller (PID 0x1140), using the free slot +0x368.
 
 Usage:
     python patch_mk2.py <input.exe> <output.exe>            apply the patch
     python patch_mk2.py <input.exe> <output.exe> --revert   undo it
 
-Binaries analyzed (SHA-256 in VERSIONS) are patched at their known offsets. Any other Maschine 3.x
+Binaries analyzed (SHA-256 in VERSIONS) are patched at their known offsets. Any other music software.x
 build is patched only if its Jam block is found exactly once with the expected layout; anything else aborts.
 Never modifies the input file.
 """
@@ -26,6 +26,20 @@ VERSIONS = {
         (0x5C08ED, 0x1405C14ED, bytes.fromhex("480508030000"), bytes.fromhex("480568030000"),
          "ADD RAX,0x308 (Jam subscription) -> ADD RAX,0x368 (MK2 subscription)"),
         (0x5C093D, 0x1405C153D, bytes.fromhex("BA00150000"), bytes.fromhex("BA40110000"),
+         "MOV EDX,0x1500 (Jam PID) -> MOV EDX,0x1140 (MK2 PID)"),
+    ]),
+    # Same 3.7.1 build, compiled as the VST3 plugin DLL loaded by DAWs (different PE layout -> different offsets).
+    "fda7351eb59925cada6eb471845fe77a41af90d9be78959932069ebb0de44ff6": ("3.7.1 (VST3 plugin)", [
+        (0x8EAB6D, 0x1808EB76D, bytes.fromhex("480508030000"), bytes.fromhex("480568030000"),
+         "ADD RAX,0x308 (Jam subscription) -> ADD RAX,0x368 (MK2 subscription)"),
+        (0x8EABBD, 0x1808EB7BD, bytes.fromhex("BA00150000"), bytes.fromhex("BA40110000"),
+         "MOV EDX,0x1500 (Jam PID) -> MOV EDX,0x1140 (MK2 PID)"),
+    ]),
+    # Same 3.7.1 build, compiled as the AAX plugin loaded by Pro Tools.
+    "e688490ef2f6230850e3e4e644f0643ba71e2a7cf87db374ba3318ce1e3f6824": ("3.7.1 (AAX plugin)", [
+        (0x8EAB0D, 0x1808EB70D, bytes.fromhex("480508030000"), bytes.fromhex("480568030000"),
+         "ADD RAX,0x308 (Jam subscription) -> ADD RAX,0x368 (MK2 subscription)"),
+        (0x8EAB5D, 0x1808EB75D, bytes.fromhex("BA00150000"), bytes.fromhex("BA40110000"),
          "MOV EDX,0x1500 (Jam PID) -> MOV EDX,0x1140 (MK2 PID)"),
     ]),
 }
@@ -92,7 +106,7 @@ def file_version(data):
 
 
 def find_by_pattern(data):
-    """Locates the Jam block in an unanalyzed Maschine 3.x build. Returns ("original" | "patched", version, patches)
+    """Locates the Jam block in an unanalyzed music software.x build. Returns ("original" | "patched", version, patches)
     only when the block appears exactly once and slot 0x368 is not used anywhere else."""
     version = file_version(data)
     if not version or not version.startswith("3."):
@@ -145,7 +159,7 @@ def main():
 
     state, version, patches = identify(data)
     if revert and state != "patched":
-        sys.exit("ABORTED: the input is not a patched Maschine 3 file")
+        sys.exit("ABORTED: the input is not a patched music software file")
     if not revert and state != "original":
         sys.exit(f"ABORTED: the Jam block was not found with the expected layout (already patched or unsupported build)\n"
                  f"  SHA-256 {sha256(data)}")
@@ -153,7 +167,7 @@ def main():
     if out is None:
         sys.exit(f"ABORTED {log}")
 
-    print(f"Maschine {version}" + ("" if is_analyzed(patches) else " (found by pattern, not analyzed)"))
+    print(f"Music software {version}" + ("" if is_analyzed(patches) else " (found by pattern, not analyzed)"))
     print("\n".join(log))
     with open(dst, "wb") as f:
         f.write(out)

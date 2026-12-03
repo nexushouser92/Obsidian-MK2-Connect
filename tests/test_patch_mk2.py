@@ -1,4 +1,4 @@
-"""Tests for patch_mk2.py on small synthetic PE files: no Native Instruments binary is needed.
+"""Tests for patch_mk2.py on small synthetic PE files: no vendor binary is needed.
 
 Run with: python -m unittest discover -s tests
 """

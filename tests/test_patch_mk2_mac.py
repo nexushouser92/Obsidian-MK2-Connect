@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -351,6 +352,122 @@ class ActivatorTests(unittest.TestCase):
         lines = self.status_output("--porcelain")
         self.assertEqual(lines[0], "unsupported")
         self.assertIn("cannot be patched safely", lines[1])
+
+
+def make_bundle(path, patched=False, version="3.3.0"):
+    """Creates a minimal fake bundle (app/plugin) at path, with a fat x86_64+arm64 binary and a signature folder."""
+    os.makedirs(os.path.join(path, "Contents", "MacOS"))
+    os.makedirs(os.path.join(path, "Contents", "_CodeSignature"))
+    with open(os.path.join(path, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump({"CFBundleShortVersionString": version}, f)
+    with open(os.path.join(path, "Contents", "_CodeSignature", "CodeResources"), "w") as f:
+        f.write("original signature")
+    with open(mk2_patcher_mac.exe_path(path), "wb") as f:
+        f.write(fat(thin_x86(patched=patched), thin_arm(patched=patched)))
+
+
+class MultiTargetTests(unittest.TestCase):
+    """find_targets()/multi_status()/multi_apply() auto-detecting several installed bundle formats at once."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.standalone = os.path.join(self.dir.name, "Maschine 3.app")
+        self.vst3 = os.path.join(self.dir.name, "Maschine 3.vst3")
+        self.specs = [
+            ("Standalone application", "standalone", self.standalone),
+            ("VST3 plugin", "vst3", self.vst3),
+            ("Audio Unit plugin", "au", os.path.join(self.dir.name, "nonexistent.component")),
+        ]
+        self.backup_dir_patch = mock.patch.object(mk2_patcher_mac, "BACKUP_DIR", os.path.join(self.dir.name, "backup"))
+        self.specs_patch = mock.patch.object(mk2_patcher_mac, "TARGET_SPECS", self.specs)
+        self.backup_dir_patch.start()
+        self.specs_patch.start()
+        self.signed = []
+
+    def tearDown(self):
+        self.specs_patch.stop()
+        self.backup_dir_patch.stop()
+        self.dir.cleanup()
+
+    def sign(self, app):
+        self.signed.append(app)
+        with open(os.path.join(app, "Contents", "_CodeSignature", "CodeResources"), "w") as f:
+            f.write("ad hoc signature")
+
+    def test_find_targets_only_lists_whats_on_disk(self):
+        make_bundle(self.standalone)
+        make_bundle(self.vst3)
+        found = mk2_patcher_mac.find_targets()
+        self.assertEqual([f[0] for f in found], ["Standalone application", "VST3 plugin"])
+        self.assertEqual(found[1][3], os.path.join(mk2_patcher_mac.BACKUP_DIR, "vst3"))
+
+    def test_find_targets_empty_when_nothing_installed(self):
+        self.assertEqual(mk2_patcher_mac.find_targets(), [])
+
+    def test_multi_status_reports_each_installed_format(self):
+        make_bundle(self.standalone)
+        make_bundle(self.vst3, patched=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mk2_patcher_mac.multi_status(porcelain=True)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0].split("\t")[:3], ["standalone", "original", "Standalone application"])
+        self.assertEqual(lines[1].split("\t")[:3], ["vst3", "patched", "VST3 plugin"])
+
+    def test_multi_status_without_any_install_says_so(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mk2_patcher_mac.multi_status(porcelain=False)
+        self.assertIn("No compatible installation was found", out.getvalue())
+
+    def test_multi_apply_enables_every_original_bundle_in_one_call(self):
+        make_bundle(self.standalone)
+        make_bundle(self.vst3)
+        mk2_patcher_mac.multi_apply(True, assume_yes=True, running=lambda: False, sign_app=self.sign)
+        self.assertEqual(mk2_patcher_mac.describe(self.standalone)[0], "patched")
+        self.assertEqual(mk2_patcher_mac.describe(self.vst3)[0], "patched")
+        self.assertEqual(sorted(self.signed), sorted([self.standalone, self.vst3]))
+
+    def test_multi_apply_skips_bundles_already_in_the_right_state(self):
+        make_bundle(self.standalone, patched=True)
+        make_bundle(self.vst3)
+        mk2_patcher_mac.multi_apply(True, assume_yes=True, running=lambda: False, sign_app=self.sign)
+        self.assertEqual(self.signed, [self.vst3])
+
+    def test_multi_apply_restore_puts_back_only_patched_bundles(self):
+        make_bundle(self.standalone)
+        make_bundle(self.vst3)
+        mk2_patcher_mac.multi_apply(True, assume_yes=True, running=lambda: False, sign_app=self.sign)
+        self.signed.clear()
+        mk2_patcher_mac.multi_apply(False, assume_yes=True, running=lambda: False, sign_app=self.sign)
+        self.assertEqual(mk2_patcher_mac.describe(self.standalone)[0], "original")
+        self.assertEqual(mk2_patcher_mac.describe(self.vst3)[0], "original")
+
+    def test_multi_apply_raises_when_nothing_is_installed(self):
+        with self.assertRaises(mk2_patcher_mac.Abort):
+            mk2_patcher_mac.multi_apply(True, assume_yes=True, running=lambda: False, sign_app=self.sign)
+
+    def test_multi_apply_raises_when_nothing_needs_it(self):
+        make_bundle(self.standalone, patched=True)
+        with self.assertRaises(mk2_patcher_mac.Abort):
+            mk2_patcher_mac.multi_apply(True, assume_yes=True, running=lambda: False, sign_app=self.sign)
+
+    def test_multi_apply_continues_after_one_bundle_fails(self):
+        make_bundle(self.standalone)
+        make_bundle(self.vst3)
+
+        def failing_sign(app):
+            if app == self.standalone:
+                raise mk2_patcher_mac.Abort("codesign failed: boom")
+            return self.sign(app)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mk2_patcher_mac.multi_apply(True, assume_yes=True, running=lambda: False, sign_app=failing_sign)
+        self.assertIn("codesign failed", out.getvalue())
+        self.assertEqual(mk2_patcher_mac.describe(self.standalone)[0], "original")
+        self.assertEqual(mk2_patcher_mac.describe(self.vst3)[0], "patched")
 
 
 if __name__ == "__main__":

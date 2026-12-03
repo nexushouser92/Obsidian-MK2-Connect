@@ -7,7 +7,6 @@ import Cocoa
 import CoreText
 
 let jamWarning = "!!! WARNING: JAM CONTROLLER WILL STOP WORKING IN THE MUSIC SOFTWARE WHILE THE MK2 IS ENABLED !!!"
-let defaultApp = "/Applications/Native Instruments/Maschine 3/Maschine 3.app"
 let python = "/usr/bin/python3"
 let toolPath = (Bundle.main.resourcePath ?? ".") + "/mk2_patcher_mac.py"
 
@@ -62,8 +61,13 @@ func tool(_ arguments: [String]) -> Output {
 }
 
 /// Runs enable/restore as root with the macOS password dialog (-B: no .pyc files owned by root).
-func toolAsAdmin(_ action: String, app: String) -> Output {
-    let command = [python, "-B", toolPath, action, "--yes", "--app", app].map(shellQuote).joined(separator: " ")
+/// app is nil to act on every auto-detected bundle (standalone + VST3 + AU + AAX) at once.
+func toolAsAdmin(_ action: String, app: String?) -> Output {
+    var arguments = [python, "-B", toolPath, action, "--yes"]
+    if let app = app {
+        arguments += ["--app", app]
+    }
+    let command = arguments.map(shellQuote).joined(separator: " ")
     return run("/usr/bin/osascript", ["-e", "do shell script \(appleScriptString(command)) with administrator privileges"])
 }
 
@@ -80,6 +84,15 @@ func softwareIsRunning() -> Bool {
     run("/usr/bin/pgrep", ["-x", "Maschine 3"]).code == 0
 }
 
+/// One auto-detected bundle's status line, as printed by `mk2_patcher_mac.py status --porcelain`
+/// (tab-separated: slug, state, label, message).
+struct TargetStatus {
+    let slug: String
+    let state: String
+    let label: String
+    let message: String
+}
+
 final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var layoutStack: NSStackView!
@@ -88,8 +101,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let chooseButton = NSButton(title: "Choose another version…", target: nil, action: nil)
     let spinner = NSProgressIndicator()
     var infoSheet: NSWindow?
-    var appPath = defaultApp
+    // Set only by "Select other version…"; nil means every auto-detected bundle (standalone + VST3 + AU + AAX).
+    var customAppPath: String?
     var state = "unsupported"
+    var targets: [TargetStatus] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
@@ -266,19 +281,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func refresh() {
         state = "unsupported"
+        targets = []
         busy("Checking music software… (takes a few seconds)")
-        let app = appPath
+        let args: [String] = customAppPath.map { ["status", "--porcelain", "--app", $0] } ?? ["status", "--porcelain"]
         DispatchQueue.global().async {
-            let result = tool(["status", "--porcelain", "--app", app])
+            let result = tool(args)
             DispatchQueue.main.async { self.checked(result) }
         }
     }
 
-    func checked(_ result: Output) {
-        if result.code != 0 {
-            show(cleanError(result.err.isEmpty ? result.out : result.err), .systemRed, action: nil)
-            return
-        }
+    /// Single-bundle legacy protocol: first line is the bare state, the rest is the message.
+    func checkedSingle(_ result: Output) {
         let parts = result.out.components(separatedBy: "\n")
         state = parts.first ?? "unsupported"
         let text = parts.dropFirst().joined(separator: "\n")
@@ -287,6 +300,35 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "patched": show("Connection Successful", .systemGreen, action: "Restore original")
         default: show(text, .systemRed, action: nil)
         }
+    }
+
+    func checked(_ result: Output) {
+        if result.code != 0 {
+            show(cleanError(result.err.isEmpty ? result.out : result.err), .systemRed, action: nil)
+            return
+        }
+        if customAppPath != nil {
+            checkedSingle(result)
+            return
+        }
+        targets = result.out.split(separator: "\n").compactMap { line -> TargetStatus? in
+            let parts = line.components(separatedBy: "\t")
+            guard parts.count >= 4 else { return nil }
+            return TargetStatus(slug: parts[0], state: parts[1], label: parts[2], message: parts[3...].joined(separator: "\t"))
+        }
+        if targets.isEmpty {
+            state = "unsupported"
+            show("No compatible installation was found. Use “Select other version…” to locate the application or plugin.",
+                .systemRed, action: nil)
+            return
+        }
+        let canEnable = targets.contains { $0.state == "original" }
+        let canRestore = targets.contains { $0.state == "patched" }
+        state = canEnable ? "original" : (canRestore ? "patched" : "unsupported")
+        let text = targets.map { $0.message }.joined(separator: "\n")
+        let color: NSColor = canEnable ? .labelColor : (canRestore ? .systemGreen : .systemRed)
+        let action = canEnable ? "Activate MK2" : (canRestore ? "Restore original" : nil)
+        show(text, color, action: action)
     }
 
     func alert(_ title: String, _ text: String, style: NSAlert.Style = .informational) {
@@ -310,7 +352,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.show("Unsupported app. Select a compatible version.", .systemRed, action: nil)
                 return
             }
-            self.appPath = url.path
+            self.customAppPath = url.path
             self.refresh()
         }
     }
@@ -323,7 +365,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let revert = state == "patched"
         busy("Working… macOS will ask for your password.")
-        let app = appPath
+        let app = customAppPath
         DispatchQueue.global().async {
             let result = toolAsAdmin(revert ? "restore" : "enable", app: app)
             DispatchQueue.main.async { self.finished(revert, result) }
