@@ -12,10 +12,12 @@ BEFORE YOU START
 - This is unofficial software. Use it at your own risk.
 
 HOW TO ENABLE THE MK2
-1. Close the music software.
+1. Close the music software and any DAW hosting it as a plugin.
 2. Open "MK2 Activator.exe" and allow it to make changes.
 3. Click "Enable MK2".
-4. Connect the MK2 and open the music software.
+4. Connect the MK2 and open the music software or your DAW.
+
+The activator patches the standalone application and, separately, its VST3 and AAX plugin builds in one action, so the MK2 works both standalone and when the software is loaded as a plugin inside a DAW.
 
 HOW TO RESTORE THE ORIGINAL
 Open the activator and click "Restore original". You can also repair the music software using your software provider’s installer.

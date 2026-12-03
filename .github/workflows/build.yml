@@ -1,5 +1,5 @@
 # Tests and builds the MK2 Activator on every push and pull request.
-# Version tags publish only the macOS package; Windows remains an internal build artifact.
+# Version tags publish both the macOS and Windows packages to the same release.
 name: Build
 
 on:
@@ -61,8 +61,14 @@ jobs:
 
       - name: Build MK2 Activator.exe
         run: |
-          python -m pip install pyinstaller==6.11.1
-          python -m PyInstaller --onefile --windowed --uac-admin --name "MK2 Activator" mk2_patcher.py
+          python -m pip install pyinstaller==6.11.1 pillow
+          python -m PyInstaller --onefile --windowed --uac-admin --name "MK2 Activator" `
+            --icon assets/obsidian-icon.ico `
+            --add-data "assets/obsidian-logo.png;assets" `
+            --add-data "assets/obsidian-icon.ico;assets" `
+            --add-data "assets/Inter-Regular.ttf;assets" `
+            --add-data "assets/Inter-SemiBold.ttf;assets" `
+            mk2_patcher.py
 
       - name: Compute SHA-256
         shell: pwsh
@@ -79,3 +85,13 @@ jobs:
             dist/MK2 Activator.exe
             dist/SHA256.txt
             dist/README.txt
+
+      - name: Attach Windows release files
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MK2 Activator.exe
+            dist/SHA256.txt
+            dist/README.txt
+          generate_release_notes: true
